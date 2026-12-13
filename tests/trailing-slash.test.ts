@@ -31,6 +31,67 @@ import { APP_FIXTURE_DIR, startFixtureServer } from "./helpers.js";
 function copyAppFixtureWithTrailingSlash(prefix: string, trailingSlash: boolean): string {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   fs.cpSync(APP_FIXTURE_DIR, tmpDir, { recursive: true });
+  // The RSC module runner resolves bare imports from the temporary Vite root.
+  // Link declared dependencies without replacing the isolated node_modules
+  // directory or its fixture-local fake packages.
+  const workspaceNodeModules = path.resolve(import.meta.dirname, "../node_modules");
+  const fixtureNodeModules = path.join(tmpDir, "node_modules");
+
+  const workspacePackages = ["@vitejs/plugin-rsc", "react", "react-dom", "vite", "vite-plus"];
+
+  for (const packageName of workspacePackages) {
+    const source = path.join(workspaceNodeModules, packageName);
+    const destination = path.join(fixtureNodeModules, packageName);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.rmSync(destination, { recursive: true, force: true });
+    fs.symlinkSync(source, destination, "dir");
+  }
+
+  // react-server-dom-webpack is in pnpm's virtual store, not a direct
+  // workspace dependency.
+  const pnpmStore = path.join(workspaceNodeModules, ".pnpm");
+  const reactServerPackage = fs
+    .readdirSync(pnpmStore)
+    .find((name) => name.startsWith("react-server-dom-webpack@"));
+
+  if (!reactServerPackage) {
+    throw new Error("Could not find react-server-dom-webpack in the pnpm store");
+  }
+
+  const reactServerSource = path.join(
+    pnpmStore,
+    reactServerPackage,
+    "node_modules",
+    "react-server-dom-webpack",
+  );
+
+  if (!fs.existsSync(path.join(reactServerSource, "package.json"))) {
+    throw new Error(`react-server-dom-webpack package is missing at ${reactServerSource}`);
+  }
+
+  fs.rmSync(path.join(fixtureNodeModules, "react-server-dom-webpack"), {
+    recursive: true,
+    force: true,
+  });
+  fs.symlinkSync(
+    reactServerSource,
+    path.join(fixtureNodeModules, "react-server-dom-webpack"),
+    "dir",
+  );
+
+  // Link local Vinext and the fixture-local fake packages.
+  const localPackages: Array<[string, string]> = [
+    ["vinext", path.resolve(import.meta.dirname, "../packages/vinext")],
+    ...["fake-context-lib", "fake-css-lib", "fake-css-module-lib"].map((name): [string, string] => [
+      name,
+      path.join(tmpDir, "__test_packages__", name),
+    ]),
+  ];
+
+  for (const [packageName, packageSource] of localPackages) {
+    fs.rmSync(path.join(fixtureNodeModules, packageName), { recursive: true, force: true });
+    fs.symlinkSync(packageSource, path.join(fixtureNodeModules, packageName), "dir");
+  }
   fs.rmSync(path.join(tmpDir, "node_modules", ".vite"), { recursive: true, force: true });
   // Replace the default app-basic next.config.ts. It carries a long list of
   // redirects/rewrites/headers used by other suites; we want a clean slate so

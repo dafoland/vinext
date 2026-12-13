@@ -42,6 +42,46 @@ function createTransform(resolve: TestResolve, filter?: TestFilter) {
   ) => Promise<{ code: string } | null>;
 }
 
+function createESMTransform(environmentOverrides?: Record<string, unknown>) {
+  const plugin = createPlugin(
+    vi.fn(async () => undefined),
+    () => undefined,
+  );
+  const hook = plugin.transform;
+  const handler = typeof hook === "function" ? hook : hook?.handler;
+  const environment = {
+    mode: "dev",
+    config: {
+      cacheDir: "/app/node_modules/.vite",
+      dev: { moduleRunnerTransform: true },
+      plugins: [],
+    },
+    ...environmentOverrides,
+  };
+  return handler!.bind({ environment } as never) as (
+    code: string,
+    id: string,
+  ) => Promise<{ code: string } | null>;
+}
+
+/** Execute transformed ESM with mocked dynamic imports. */
+const AsyncFunction = (async () => {}).constructor as new (
+  ...args: string[]
+) => (...args: unknown[]) => Promise<unknown>;
+
+async function evaluateESM(code: string, modules: Record<string, () => Promise<object>>) {
+  const loads: string[] = [];
+  const body = code
+    .replaceAll("import(", "__import(")
+    .replace("export function read", "function read");
+  const module = new AsyncFunction("__import", `${body}\nreturn read;`);
+  const read = (await module((target: string) => {
+    loads.push(target);
+    return modules[target]?.() ?? Promise.reject(new Error(`Cannot find module '${target}'`));
+  })) as () => unknown;
+  return { read, loads };
+}
+
 describe("vinext:require-condition-resolution", () => {
   it("pre-resolves package require calls with the require import kind", async () => {
     const resolve = vi.fn(async (_specifier: string, _importer: string, isRequire: boolean) =>
@@ -253,6 +293,136 @@ describe("vinext:require-condition-resolution", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("lowers module-level literal requires in unbundled ESM dependencies", async () => {
+    const transform = createESMTransform();
+    const result = await transform(
+      `import.meta.url;\nconst fs = require("node:fs");\nexport { fs };`,
+      "/app/node_modules/example/index.mjs",
+    );
+
+    expect(result?.code).toContain('__vinext_require__(await import("node:fs"))');
+    expect(result?.code).toContain("export { fs }");
+    expect(result?.code).toContain("function __vinext_require__");
+  });
+
+  it("keeps function-level requires lazy and preserves rejected imports", async () => {
+    const transform = createESMTransform();
+    const result = await transform(
+      `import.meta.url;\nexport function read() { return require("node:fs"); }`,
+      "/app/node_modules/example/index.mjs",
+    );
+
+    expect(result?.code).toContain(
+      'const __vinext_require_0__ = await __vinext_require_load__(import("node:fs"));',
+    );
+    expect(result?.code).toContain("return __vinext_require_0__()");
+    expect(result?.code).toContain(
+      "return load.then((m) => () => __vinext_require__(m), (error) => () => { throw error; });",
+    );
+  });
+
+  it("preserves shebang and directives while placing required loads correctly", async () => {
+    const transform = createESMTransform();
+    const result = await transform(
+      [
+        `#!/usr/bin/env node`,
+        `"use client"`,
+        `import.meta.url;`,
+        `const path = require("node:path");`,
+        `export function read() { return require("./data.json"); }`,
+        `export class Example { static value = require("./static.js"); }`,
+      ].join("\n"),
+      "/app/node_modules/example/index.mjs",
+    );
+
+    expect(result).not.toBeNull();
+    const code = result!.code;
+    expect(code.indexOf("#!/usr/bin/env node")).toBe(0);
+    expect(code.indexOf('"use client"')).toBeLessThan(code.indexOf("const __vinext_require_"));
+    expect(code).toContain('__vinext_require__(await import("node:path"))');
+    expect(code).toContain("return __vinext_require_0__()");
+    expect(code).toContain("static value = __vinext_require_1__()");
+  });
+
+  it("executes lazy requires with CommonJS interop and preserved load errors", async () => {
+    const transform = createESMTransform();
+    const result = await transform(
+      [
+        `export function read() {`,
+        `  let missing = "fallback";`,
+        `  try { missing = require("missing"); } catch (error) { missing = error.message; }`,
+        `  return { missing, cjs: require("cjs"), esm: require("esm") };`,
+        `}`,
+      ].join("\n"),
+      "/app/node_modules/example/index.mjs",
+    );
+
+    expect(result).not.toBeNull();
+
+    const cjs = { named: "named" };
+    const esm = { default: "default", named: "named" };
+    const { read, loads } = await evaluateESM(result!.code, {
+      cjs: async () => ({ default: cjs, named: "named" }),
+      esm: async () => esm,
+    });
+
+    expect(read()).toEqual({
+      missing: "Cannot find module 'missing'",
+      cjs,
+      esm,
+    });
+    expect(loads).toEqual(["missing", "cjs", "esm"]);
+  });
+
+  it("chooses helper names that do not collide with dependency identifiers", async () => {
+    const transform = createESMTransform();
+    const result = await transform(
+      `const __vinext_require_0__ = 1;\nexport function read() { return require("x"); }`,
+      "/app/node_modules/example/index.mjs",
+    );
+
+    expect(result?.code).toContain(
+      'const __vinext_require_$0__ = await __vinext_require_$load__(import("x"));',
+    );
+    expect(result?.code).toContain("const __vinext_require_0__ = 1;");
+  });
+
+  it("does not transform a lexically shadowed require in an ESM dependency", async () => {
+    const transform = createESMTransform();
+    const code = `import.meta.url;\nexport function read(require) { return require("node:fs"); }`;
+
+    expect(await transform(code, "/app/node_modules/example/index.mjs")).toBeNull();
+  });
+
+  it("defers same-package instance-field requires until after class evaluation", async () => {
+    const transform = createESMTransform();
+    const result = await transform(
+      `import.meta.url;\nexport class Example { value = require("./local.js"); }`,
+      "/app/node_modules/example/index.mjs",
+    );
+
+    expect(result?.code).toContain("value = __vinext_require_0__()");
+    expect(result).toBeDefined();
+    expect(result!.code.indexOf("class Example")).toBeLessThan(
+      result!.code.indexOf("const __vinext_require_0__ = await"),
+    );
+  });
+
+  it("skips the Vite dependency cache and Vitest environments", async () => {
+    const cacheTransform = createESMTransform();
+    const vitestTransform = createESMTransform({
+      config: {
+        cacheDir: "/app/node_modules/.vite",
+        dev: { moduleRunnerTransform: true },
+        plugins: [{ name: "vitest:mock" }],
+      },
+    });
+    const code = `import.meta.url;\nexport const fs = require("node:fs");`;
+
+    expect(await cacheTransform(code, "/app/node_modules/.vite/deps/example.mjs")).toBeNull();
+    expect(await vitestTransform(code, "/app/node_modules/example/index.mjs")).toBeNull();
   });
 
   it("defers stale synthetic targets to Vite's contextual load error", async () => {
